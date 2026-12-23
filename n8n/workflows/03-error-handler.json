@@ -1,0 +1,129 @@
+{
+  "name": "LendLoop 03 — Error Handler & Alerting",
+  "nodes": [
+    {
+      "parameters": {},
+      "id": "node-error-trigger",
+      "name": "Workflow Error Trigger",
+      "type": "n8n-nodes-base.errorTrigger",
+      "typeVersion": 1,
+      "position": [220, 300]
+    },
+    {
+      "parameters": {
+        "jsCode": "const crypto = require('crypto');\nconst err = $input.first().json;\nconst workflowName = err.workflow?.name || 'unknown-workflow';\nconst executionId = String(err.execution?.id || Date.now());\nconst failedNode = err.execution?.lastNodeExecuted || 'unknown-node';\nconst errorMessage = String(err.execution?.error?.message || 'Unhandled n8n workflow error').slice(0, 400);\n\nconst secret = $env.LENDLOOP_WEBHOOK_SECRET || '';\nconst convexSiteUrl = $env.LENDLOOP_CONVEX_SITE_URL || '';\nconst alertSinkUrl = $env.LENDLOOP_ERROR_ALERT_SINK_URL || '';\n\nconst payloadObj = {\n  idempotencyKey: `error:${workflowName}:${executionId}`,\n  eventType: 'workflow_error',\n  status: 'failed',\n  summary: `${workflowName} failed at ${failedNode}`,\n  workflowName,\n  executionId,\n  errorDetail: errorMessage\n};\n\nconst rawBody = JSON.stringify(payloadObj);\nconst ts = String(Math.floor(Date.now() / 1000));\nconst sig = secret\n  ? 'sha256=' + crypto.createHmac('sha256', secret).update(`${ts}.${rawBody}`).digest('hex')\n  : '';\n\nconsole.error('[LendLoop n8n Workflow Failure]', rawBody);\n\nreturn [{\n  json: {\n    convexUrl: convexSiteUrl ? `${convexSiteUrl.replace(/\\/$/, '')}/api/n8n/automation-events` : '',\n    alertSinkUrl,\n    timestamp: ts,\n    signature: sig,\n    rawBody,\n    payloadObj\n  }\n}];"
+      },
+      "id": "node-format-error",
+      "name": "Sanitize & Sign Error Audit Record",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [480, 300]
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "string": [
+            {
+              "value1": "={{ $json.convexUrl }}",
+              "operation": "isNotEmpty"
+            }
+          ]
+        }
+      },
+      "id": "node-can-report-convex",
+      "name": "Can Report to Convex?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2,
+      "position": [740, 220]
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "={{ $json.convexUrl }}",
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [
+            { "name": "Content-Type", "value": "application/json" },
+            { "name": "X-LendLoop-Timestamp", "value": "={{ $json.timestamp }}" },
+            { "name": "X-LendLoop-Signature", "value": "={{ $json.signature }}" }
+          ]
+        },
+        "sendBody": true,
+        "contentType": "raw",
+        "rawContentType": "application/json",
+        "body": "={{ $json.rawBody }}",
+        "options": {
+          "timeout": 10000
+        }
+      },
+      "id": "node-report-convex",
+      "name": "Record Failure in Convex Audit Log",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [1010, 220],
+      "retryOnFail": true,
+      "maxTries": 3,
+      "waitBetweenTries": 2000
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "string": [
+            {
+              "value1": "={{ $json.alertSinkUrl }}",
+              "operation": "isNotEmpty"
+            }
+          ]
+        }
+      },
+      "id": "node-can-alert-ops",
+      "name": "Has Ops Alert Sink?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2,
+      "position": [740, 410]
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "={{ $json.alertSinkUrl }}",
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={{ JSON.stringify({ severity: 'error', service: 'lendloop-n8n', ...$json.payloadObj }) }}",
+        "options": {
+          "timeout": 10000
+        }
+      },
+      "id": "node-alert-ops",
+      "name": "Notify Ops Alert Channel",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [1010, 410],
+      "retryOnFail": true,
+      "maxTries": 2,
+      "waitBetweenTries": 2000
+    }
+  ],
+  "connections": {
+    "Workflow Error Trigger": {
+      "main": [[{ "node": "Sanitize & Sign Error Audit Record", "type": "main", "index": 0 }]]
+    },
+    "Sanitize & Sign Error Audit Record": {
+      "main": [
+        [
+          { "node": "Can Report to Convex?", "type": "main", "index": 0 },
+          { "node": "Has Ops Alert Sink?", "type": "main", "index": 0 }
+        ]
+      ]
+    },
+    "Can Report to Convex?": {
+      "main": [[{ "node": "Record Failure in Convex Audit Log", "type": "main", "index": 0 }]]
+    },
+    "Has Ops Alert Sink?": {
+      "main": [[{ "node": "Notify Ops Alert Channel", "type": "main", "index": 0 }]]
+    }
+  },
+  "settings": {
+    "executionOrder": "v1"
+  },
+  "active": false
+}
